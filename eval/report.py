@@ -1292,7 +1292,8 @@ def _readme_table(data: dict) -> list[str]:
         "",
         _readme_offramp_sentence(s) + f" Separately, {s['false_reauth_total']} of "
         f"{s['reauth_total']} REAUTHs went to mandates whose true cause is not "
-        f"`CANT_PAY_EVER` — but {s['compliance_reauth_total']} of those are "
+        f"`CANT_PAY_EVER` — but "
+        f"{s['false_reauth_total'] - s['false_reauth_inference_total']} of those are "
         f"the above-AFA-cliff compliance route (clause 8(a)/8(b), legally "
         f"mandatory regardless of belief), so only "
         f"{s['false_reauth_inference_total']} were ever a genuine "

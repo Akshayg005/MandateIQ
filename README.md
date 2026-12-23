@@ -18,23 +18,23 @@ In India, when you subscribe to something — Netflix, a gym, an insurance premi
 2. **Your payment method is dead.** Card expired, account closed, mandate revoked.
 3. **You want out.** You're not going to say so out loud — you're just going to let the debit fail and hope it goes away.
 
-Every retry system on the market — including what Razorpay does today — treats all three the same way: **retry blindly on a fixed schedule** (a few days apart), and after 4 total tries (the maximum India's payments network, NPCI, allows), give up. This project calls that the **ladder**, and it's the industry standard this whole build is measured against.
+Every retry system on the market — including what Razorpay does today — treats all three the same way: **retry blindly on a fixed schedule** (one day apart), and after 4 total tries (the maximum India's payments network, NPCI, allows), give up. This project calls that the **ladder**, and it's the industry standard this whole build is measured against.
 
 **The ladder's problem isn't the schedule, it's that one response fits nobody.** A quick example — say three different customers all miss a payment on the same day:
 
 | Customer | What's actually going on | What the ladder does | What actually helps |
 |---|---|---|---|
-| Priya | Payday is in 4 days | Retries randomly over the next 3 days — often *before* she's paid | Wait, then retry once she's likely to have money |
+| Priya | Payday is in 4 days | Retries on each of the next 3 days — all *before* she's paid | Wait, then retry once she's likely to have money |
 | Raj | His card expired last month | Gets retried 3 more times against a dead card | Ask him to add a new card — retrying is pointless |
 | Meera | She meant to cancel weeks ago | Gets retried 3 more times and re-notified each time | Offer her an easy pause/downgrade/cancel instead of chasing her |
 
-Retrying Raj wastes all 4 of his mandate's lifetime attempts on a card that will never work. Retrying Meera is worse than pointless — under India's rules a customer must be re-notified before every retry attempt, so grinding her with retries she's already trying to escape is the kind of "subscription trap" India's consumer-protection regulator has flagged as a banned practice.
+Retrying Raj wastes all 4 of the cycle's attempts on a card that will never work. Retrying Meera is worse than pointless — under India's rules a customer must be re-notified before every retry attempt, so grinding her with retries she's already trying to escape is the kind of "subscription trap" India's consumer-protection regulator has flagged as a banned practice.
 
 **This project tries to tell Priya, Raj, and Meera apart — using only the kind of information a payments company already has (how the failure looked, when it happened, how large the payment is) — and then do the matching thing for each, instead of one blind retry schedule for everyone.** The three "reasons" above are what the code calls `CANT_PAY_NOW`, `CANT_PAY_EVER`, and `WONT_PAY` — see [The problem](#the-problem) below for the full table.
 
-**The honest trade this makes:** correctly identifying Raj and Meera means *not* spending retry attempts trying to collect from them — which means this system recovers **less money in the short term** than blindly retrying everyone would. The bet is that it keeps more customers as customers in the long run (a business that can't ever be measured in this evaluation — see [What this can't do](#what-this-cant-do)), because a customer offered a pause is more likely to come back than one hounded into cancelling. The [Results](#results) section shows exactly how much money that trade costs, seed by seed, not as an average that could hide it.
+**The honest trade this makes:** correctly identifying Raj and Meera means *not* spending retry attempts trying to collect from them — which means this system recovers **less money in the short term** than blindly retrying everyone would. The bet is that it keeps more customers as customers in the long run (a benefit this evaluation can't measure — see [What this can't do](#what-this-cant-do)), because a customer offered a pause is more likely to come back than one hounded into cancelling. The [Results](#results) section shows exactly how much money that trade costs, seed by seed, not as an average that could hide it.
 
-**Why this can't just copy what US companies (like Stripe) do:** India's payment rules make the problem structurally different. A retry can't react to what just happened — every attempt has to be scheduled at least 24 hours in advance, by law. And there's a hard, ever cap of 4 attempts total, not "keep trying whenever." Both of those are explained fully in the next section.
+**Why this can't just copy what US companies (like Stripe) do:** India's payment rules make the problem structurally different. A retry can't react to what just happened — every attempt has to be scheduled at least 24 hours in advance, by law. And there's a hard cap of 4 attempts per billing cycle, not "keep trying whenever." Both of those are explained fully in the next section.
 
 *(For every domain-specific word from here on — "belief," "conformal gate," "paise," and so on — see the [Glossary](#glossary) at the very end.)*
 
@@ -82,8 +82,8 @@ the US, and they are why a Stripe-shaped solution does not transfer.**
    AFA-validated opt-out in that notification — for the transaction *or the
    whole mandate*. So a notification is not free, and `OPTED_OUT` is a
    distinct outcome in this codebase, never folded into "declined".
-3. **The budget is four, ever.** NPCI allows 1 original + 3 retries per
-   cycle. Not four per week — four. That makes this a scarce-budget
+3. **The budget is four per billing cycle.** NPCI allows 1 original +
+   3 retries. Not four per week — four. That makes this a scarce-budget
    allocation problem, which is why the core is backward induction over four
    slots rather than a scheduler.
 
@@ -125,7 +125,7 @@ less money this cycle to protect lifetime value. That is the thesis, and the
 
 **Against `one_shot` it does not.** One attempt on day 2 with no model, no belief and no gate preserves more mandates than the engine in 222 of 256 comparisons, and the engine spends MORE attempts in 230 of 256. The engine's only edge over it is money, and a thin one: 154 of 256. On two of the three bars, a policy with no model in it beats this one. That is in the README because it is true, and because a reader who discovers it themselves should not have to wonder what else was left out.
 
-**The off-ramp fires, on a SYNTHETIC channel that reads privileged ground truth** (`OFFER` = 300 across every cell; 4 of 300 scored went to a mandate that would have paid — a 1.3% false-off-ramp rate (95% CI 0%–5% on the distinct sample)). The channel is configured at tpr 0.60 / fpr 0.15 and is disclosed as fabricated everywhere it appears; `reports/regimes.md` publishes its full quality curve (including a within-mandate-correlation sensitivity check the headline grid holds fixed at zero), and deliberately worthless channels at AUC 0.5, where the false rate is several times worse. This buys a tested-and-imperfect off-ramp in place of an untested-and-central one, not a good result. Separately, 8262 of 16830 REAUTHs went to mandates whose true cause is not `CANT_PAY_EVER` — but 6784 of those are the above-AFA-cliff compliance route (clause 8(a)/8(b), legally mandatory regardless of belief), so only 2452 were ever a genuine belief-inference error — see `reports/regimes.md` finding 6 for the full split (R2b).
+**The off-ramp fires, on a SYNTHETIC channel that reads privileged ground truth** (`OFFER` = 300 across every cell; 4 of 300 scored went to a mandate that would have paid — a 1.3% false-off-ramp rate (95% CI 0%–5% on the distinct sample)). The channel is configured at tpr 0.60 / fpr 0.15 and is disclosed as fabricated everywhere it appears; `reports/regimes.md` publishes its full quality curve (including a within-mandate-correlation sensitivity check the headline grid holds fixed at zero), and deliberately worthless channels at AUC 0.5, where the false rate is several times worse. This buys a tested-and-imperfect off-ramp in place of an untested-and-central one, not a good result. Separately, 8262 of 16830 REAUTHs went to mandates whose true cause is not `CANT_PAY_EVER` — but 5810 of those are the above-AFA-cliff compliance route (clause 8(a)/8(b), legally mandatory regardless of belief), so only 2452 were ever a genuine belief-inference error — see `reports/regimes.md` finding 6 for the full split (R2b).
 
 **Where we lose:** `baseline`, `delayed_salary`, `festival_season`, `issuer_outage`, `retry_storm`, `stacking_spike` — the engine recovers less money than the ladder in these regimes. The report's "Where we lose" section gives the reason for each.
 <!-- RESULTS:END -->
@@ -147,7 +147,7 @@ box. That is a property of the repo, not a promise in a diagram —
 [`scripts/guard_invariants.py`](scripts/guard_invariants.py) exits non-zero
 if `src/model/`, `src/policy/` or `src/core/` imports `google.genai`,
 `anthropic` or `openai`. It runs two ways: as `./run.sh lint` /
-`.un.ps1 lint`, and in CI on every push. It is *not* a git hook -- this
+`.\run.ps1 lint`, and in CI on every push. It is *not* a git hook -- this
 sentence claimed one until R7, and `.git/hooks/` holds only the stock
 samples, so a commit made locally was never blocked. CI is what actually
 gates a push.
@@ -181,7 +181,7 @@ retry time, is disqualifying in a payments path whatever the accuracy.
 |---|---|---|
 | **Python 3.13** | required | 3.12 works; set `PY_TARGET=python3.12` (POSIX) or edit `$PyTarget` in `setup.ps1` |
 | **Docker** | required for the test suite | one `postgres:16` container. Without it the suite **fails**, deliberately — see below |
-| **Node 20+** | optional | only the reviewer dashboard and the landing page need it |
+| **Node 20.19+ or 22.12+** | optional | only the reviewer dashboard and the landing page need it |
 | **A Gemini API key** | optional | only `bench` and `golden` call a model. Everything else — the whole decision core, the eval, the report — runs without one |
 
 ### Install, then run
@@ -255,11 +255,12 @@ making.
 
 Either way, `docker start mrdb` does the same thing directly.
 
-Without a database the suite **fails**. It does not skip. Around 150 tests —
+Without a database the suite **fails**. It does not skip. Around 170 tests —
 the whole ledger, executor, lease, void, recover, commit, webhook, dedupe,
 read-API and chaos surface — depend on Postgres, and while they used to skip
 quietly, a green suite meant nothing about the money path. Set
-`MANDATEIQ_ALLOW_PG_SKIP=1` (POSIX: `export …`, Windows: `set …`) to restore
+`MANDATEIQ_ALLOW_PG_SKIP=1` (POSIX: `export …`, PowerShell:
+`$env:MANDATEIQ_ALLOW_PG_SKIP = "1"`) to restore
 the old skipping behaviour if you genuinely want it; the skip reason then
 names the variable, so it is visible in the log as a decision rather than an
 accident.
@@ -327,7 +328,7 @@ about what it does not have. Every claim below is reproducible from
    What changed is that the lane is now **tested-and-imperfect** instead of
    **untested-and-central**; `reports/regimes.md` publishes the whole
    quality curve, including deliberately worthless channels at AUC 0.5
-   where the false rate is 20-25%. It is still the most important line in
+   where the false rate is 25%. It is still the most important line in
    this file.
 2. **The evaluation is synthetic.** It measures whether encoding real
    constraints beats ignoring them. It is not a lift number that transfers
@@ -342,13 +343,13 @@ about what it does not have. Every claim below is reproducible from
    often; the finding itself did not change direction either time.)
 4. **8,262 of 16,830 re-auth requests went to a mandate whose true cause is
    not CANT_PAY_EVER** - the issuer_outage regime's own pre-registered
-   falsification criterion, unchanged in meaning since Day 1. But 6,784 of
+   falsification criterion, unchanged in meaning since Day 1. But 5,810 of
    those are the above-AFA-cliff compliance route (clause 8(a)/8(b)): legally
    mandatory regardless of what the model believes, not a model failure. Only
-   **2,452** were ever a genuine belief-inference error - well under a third
+   **2,452** were ever a genuine belief-inference error - under a third
    of the headline number, and the split (R2b) exists because the two were
    never separated before that session. Investigated at R8 for whether
-   either half is a fixable model bug (the user asked directly): it is not.
+   either half is a fixable model bug: it is not.
    Most of this is either the AFA-cliff route above, or Bayesian updating
    behaving correctly under evidence the `issuer_outage` regime was
    pre-registered specifically to make ambiguous — reducing it further would
@@ -389,8 +390,8 @@ about what it does not have. Every claim below is reproducible from
    invented auth scheme would be a worse answer than a stated gap. It also
    caps what the acquirer-dashboard framing can claim — audit content,
    without audit controls.
-8. **There is no timing discrimination.** Every attempt lands on day 2, so
-   the `strict` and `permissive` compliance profiles are provably the same
+8. **There is no timing discrimination.** Every attempt lands on the earliest
+   legal day, so the `strict` and `permissive` compliance profiles are provably the same
    function on this evaluation.
 9. **Exit intent is weakly identified from payment data alone.** Without
    merchant product-usage signals, intent AUC is modest - which is exactly
@@ -420,7 +421,7 @@ about what it does not have. Every claim below is reproducible from
 
 `reports/results.json` publishes **means over 8 seeds** (mandates preserved
 140/200 is 140.125 rounded). `reports/mandates.json` is the **seed-0 batch
-only**, which preserves 139. Both are correct and they are not the same
+only**, which preserves 136. Both are correct and they are not the same
 number. The landing page renders the means; the reviewer dashboard renders
 seed 0. Do not compare a figure from one against a figure from the other.
 
@@ -444,7 +445,7 @@ Indian payments or the statistics.
 | Term | Meaning |
 |---|---|
 | **Mandate** (UPI AutoPay mandate) | A standing customer permission letting a merchant auto-debit their bank account every billing cycle, without asking each time — like a US "recurring card on file," but bank-account-level and government-regulated. |
-| **NPCI** | National Payments Corporation of India — runs the UPI network and sets the hard rule this project builds around: **4 attempts total** per failed payment (1 original + 3 retries), ever. |
+| **NPCI** | National Payments Corporation of India — runs the UPI network and sets the hard rule this project builds around: **4 attempts total** per failed payment (1 original + 3 retries). |
 | **RBI** | Reserve Bank of India — India's central bank. The source of the e-mandate rules (clauses 6(a), 6(c), 8(a), 8(b), etc.) this project cites at every constant. |
 | **AFA** (Additional Factor Authentication) | The extra verification step (like an OTP) Indian rules require above a certain payment amount — ₹15,000 for most subscriptions, ₹1,00,000 for insurance/mutual funds/credit cards. Above that line, the rules require asking the customer to re-authorise rather than silently retrying. |
 | **The ladder** | This project's name for the industry-standard incumbent: retry on a fixed schedule (T+1, T+2, T+3), then stop. What every number in this repo is measured against. |
@@ -495,7 +496,7 @@ Indian payments or the statistics.
 | `PROJECT_EXPLAINED.txt` | Plain-text explanation of the whole project |
 | `run.ps1` | Task runner (replaces make) |
 | **`WHAT_BROKE.md`** | **Start here for the failures.** The readable digest of the two files below — the bugs that taught something and the review findings that changed a published number, in ~180 lines |
-| `DECISIONS.md` | Where a model was used, where one deliberately wasn't (~6,300 lines, the full record) |
+| `DECISIONS.md` | Where a model was used, where one deliberately wasn't (~6,200 lines, the full record) |
 | `POSTMORTEM.md` | What broke during the build — all 12 incidents, in full |
 | `scripts/guard_*.py` | Invariants enforced mechanically, not by prose |
 | `docs/new-failure-class.md` | Checklist for adding a decline class to the taxonomy |

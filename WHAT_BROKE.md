@@ -1,6 +1,6 @@
 # What broke, and how we fixed it
 
-`POSTMORTEM.md` (12 incidents, ~860 lines) and `DECISIONS.md` (~6,300 lines)
+`POSTMORTEM.md` (12 incidents, ~860 lines) and `DECISIONS.md` (~6,200 lines)
 are the complete record. Nobody reads either end to end. **This file is the
 short version: the failures that actually taught something, and the review
 findings that changed a published conclusion.**
