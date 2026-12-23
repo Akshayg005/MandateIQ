@@ -455,3 +455,53 @@ def test_no_bare_equality_on_signature_comparison():
         assert match is None, (
             f"webhook.py must not use bare == for signature comparison, found: {match.group(0)!r}"
         )
+
+
+# === configuration and all-or-nothing handling ==============================
+
+@pytest.mark.parametrize("configured", [None, ""])
+def test_an_unset_secret_accepts_nothing(client, pg_schema, monkeypatch, configured):
+    """Signed with the empty key, which is what an unset secret used to mean."""
+    if configured is None:
+        monkeypatch.delenv("RAZORPAY_WEBHOOK_SECRET")
+    else:
+        monkeypatch.setenv("RAZORPAY_WEBHOOK_SECRET", configured)
+    body = json.dumps(_payment_failed_body()).encode()
+    res = client.post("/webhook/razorpay", content=body, headers={
+        "X-Razorpay-Signature": _sign(body, ""), "x-razorpay-event-id": "evt_unset"})
+
+    assert res.status_code == 503
+    with pg_schema.conn.cursor() as cur:
+        cur.execute("SELECT (SELECT count(*) FROM webhook_event) + (SELECT count(*) FROM ingested_event)")
+        assert cur.fetchone()[0] == 0
+
+
+def test_an_event_whose_handling_failed_is_handled_on_the_retry(client, pg_schema, monkeypatch):
+    """An opt-out that could not be stored must not be remembered as seen."""
+    from src.ingest import webhook
+
+    body = json.dumps(_subscription_cancelled_body(mandate_id="sub_RETRY")).encode()
+    headers = {"X-Razorpay-Signature": _sign(body), "x-razorpay-event-id": "evt_retry"}
+
+    def broken(*args):
+        raise RuntimeError("storage unavailable")
+
+    with monkeypatch.context() as m:
+        m.setattr(webhook, "record_lifecycle", broken)
+        with pytest.raises(RuntimeError):
+            client.post("/webhook/razorpay", content=body, headers=headers)
+
+    assert client.post("/webhook/razorpay", content=body, headers=headers).json() == {"status": "ok"}
+    assert client.post("/webhook/razorpay", content=body, headers=headers).json() == {"status": "duplicate"}
+    with pg_schema.conn.cursor() as cur:
+        cur.execute("SELECT state FROM mandate_lifecycle WHERE mandate_id = 'sub_RETRY'")
+        assert cur.fetchall() == [("REVOKED",)]
+
+
+def test_a_body_without_created_at_is_refused(client, pg_schema):
+    payload = _payment_failed_body()
+    del payload["created_at"]
+    body = json.dumps(payload).encode()
+    res = client.post("/webhook/razorpay", content=body, headers={
+        "X-Razorpay-Signature": _sign(body), "x-razorpay-event-id": "evt_undated"})
+    assert res.status_code == 400

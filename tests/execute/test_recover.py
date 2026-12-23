@@ -14,6 +14,7 @@ from src.core import clock
 from src.core.types import Action, MandateState, Profile
 from src.execute.commit import commit
 from src.execute.lease import claim as lease_claim
+from src.execute.razorpay_client import RazorpayClientError
 from src.execute.recover import UNCONFIRMED, UNRESOLVED_FINAL, reconcile
 from src.ledger.store import LedgerEntry, append, record_lifecycle_event, replay
 from src.policy.allocator import CommittedAttempt, Plan
@@ -276,3 +277,47 @@ def test_a_freshly_dangling_key_is_not_double_processed_in_one_call(pg_schema):
     rows = replay(pg_schema.conn, attempt.mandate_id)
     unconfirmed_rows = [r for r in rows if r.reason == UNCONFIRMED]
     assert len(unconfirmed_rows) == 1
+
+
+# === a lookup that fails is not an answer ===================================
+
+def test_one_failed_lookup_does_not_stop_the_others_and_is_asked_again(pg_schema):
+    down = _committed(pg_schema, decision_sha256="d-lookup-down", mandate_id="M-DOWN", committed_at=CYCLE_START)
+    fine = _committed(pg_schema, decision_sha256="d-lookup-fine", mandate_id="M-FINE", committed_at=CYCLE_START)
+    _make_dangling(pg_schema, down)
+    _make_dangling(pg_schema, fine)
+
+    class _HalfDown(_FakeClient):
+        failing = {down.idempotency_key}
+
+        def find_by_receipt(self, receipt):
+            found = super().find_by_receipt(receipt)
+            if receipt in self.failing:
+                raise RazorpayClientError("timed out")
+            return found
+
+    paid = {"id": "pay_1", "status": "captured"}
+    client = _HalfDown(found_by_key={down.idempotency_key: paid, fine.idempotency_key: paid})
+
+    results = reconcile(pg_schema.conn, client)
+    assert [r.idempotency_key for r in results] == [fine.idempotency_key]
+    # Nothing was written about the one nobody could ask about.
+    assert [r.state for r in replay(pg_schema.conn, "M-DOWN")] == ["INTENT"]
+
+    client.failing = set()
+    results = reconcile(pg_schema.conn, client)
+    assert [(r.idempotency_key, r.outcome) for r in results] == [(down.idempotency_key, "RECOVERED")]
+
+
+def test_an_outage_does_not_use_up_the_unconfirmed_passes(pg_schema):
+    attempt = _committed(pg_schema, decision_sha256="d-outage", committed_at=CYCLE_START)
+    _make_dangling(pg_schema, attempt)
+    reconcile(pg_schema.conn, _FakeClient())  # asked and answered: UNCONFIRMED
+
+    class _Down(_FakeClient):
+        def find_by_receipt(self, receipt):
+            raise RazorpayClientError("timed out")
+
+    for _ in range(10):
+        assert reconcile(pg_schema.conn, _Down(), max_unconfirmed_passes=2) == []
+    assert replay(pg_schema.conn, attempt.mandate_id)[-1].reason == UNCONFIRMED

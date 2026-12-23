@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 import pytest
 
 from src.core.types import Action, MandateState, Profile
-from src.policy.stopping_rules import AllocationContext, Verdict, permitted
+from src.policy.stopping_rules import IST, AllocationContext, Verdict, permitted
 
 
 def _ctx(**overrides) -> AllocationContext:
@@ -136,27 +136,50 @@ def test_quiet_hours_is_a_noop_without_a_timestamp():
 
 def test_quiet_hours_denies_when_at_falls_inside_the_window():
     ctx = _ctx(quiet_hours_start=21, quiet_hours_end=8)
-    at = datetime(2026, 8, 29, 23, 0, tzinfo=timezone.utc)  # 23:00, inside 21-8
+    at = datetime(2026, 8, 29, 23, 0, tzinfo=IST)  # 23:00, inside 21-8
     assert permitted(Action.ATTEMPT, ctx, at=at) == Verdict.DENY
 
 
 def test_quiet_hours_denies_past_midnight_too():
     """The window wraps past midnight -- 03:00 is inside 21:00-08:00."""
     ctx = _ctx(quiet_hours_start=21, quiet_hours_end=8)
-    at = datetime(2026, 8, 30, 3, 0, tzinfo=timezone.utc)
+    at = datetime(2026, 8, 30, 3, 0, tzinfo=IST)
     assert permitted(Action.ATTEMPT, ctx, at=at) == Verdict.DENY
 
 
 def test_quiet_hours_allows_daytime():
     ctx = _ctx(quiet_hours_start=21, quiet_hours_end=8)
-    at = datetime(2026, 8, 29, 14, 0, tzinfo=timezone.utc)  # 14:00, outside 21-8
+    at = datetime(2026, 8, 29, 14, 0, tzinfo=IST)  # 14:00, outside 21-8
     assert permitted(Action.ATTEMPT, ctx, at=at) == Verdict.ALLOW
 
 
 def test_quiet_hours_does_not_gate_stop():
     ctx = _ctx(quiet_hours_start=21, quiet_hours_end=8)
-    at = datetime(2026, 8, 29, 23, 0, tzinfo=timezone.utc)
+    at = datetime(2026, 8, 29, 23, 0, tzinfo=IST)
     assert permitted(Action.STOP, ctx, at=at) == Verdict.ALLOW
+
+
+@pytest.mark.parametrize("utc_hour, utc_minute, verdict", [
+    (10, 0, Verdict.ALLOW),   # 15:30 in India
+    (4, 30, Verdict.ALLOW),   # 10:00 in India, 04:30 on a UTC clock
+    (2, 30, Verdict.ALLOW),   # 08:00 in India, the first permitted minute
+    (2, 29, Verdict.DENY),    # 07:59 in India
+    (15, 29, Verdict.ALLOW),  # 20:59 in India
+    (15, 30, Verdict.DENY),   # 21:00 in India
+    (16, 30, Verdict.DENY),   # 22:00 in India, 16:30 on a UTC clock
+])
+def test_quiet_hours_are_read_on_an_indian_clock(utc_hour, utc_minute, verdict):
+    """scheduled_for comes back from Postgres in whatever zone the session
+    uses. The customer's hour is the Indian one."""
+    ctx = _ctx(quiet_hours_start=21, quiet_hours_end=8)
+    at = datetime(2026, 8, 29, utc_hour, utc_minute, tzinfo=timezone.utc)
+    assert permitted(Action.ATTEMPT, ctx, at=at) == verdict
+
+
+def test_quiet_hours_refuse_a_timestamp_without_a_zone():
+    ctx = _ctx(quiet_hours_start=21, quiet_hours_end=8)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        permitted(Action.ATTEMPT, ctx, at=datetime(2026, 8, 29, 14, 0))
 
 
 # === AllocationContext helpers ===============================================

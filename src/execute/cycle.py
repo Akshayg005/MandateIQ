@@ -31,22 +31,32 @@ a separate, already-gated concern (B10); a real deployment runs it alongside
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime
+import logging
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 
 from src.core import clock
 from src.core.types import Action, DeclineClass, LedgerState, Outcome, Profile
-from src.execute.commit import commit
-from src.execute.executor import Result, execute
+from src.execute.commit import CommitError, commit
+from src.execute.executor import PENDING_WEBHOOK_CONFIRMATION, Result, execute
 from src.execute.keys import ScheduledAttempt
 from src.execute.razorpay_client import RazorpayLike
+from src.execute.recover import UNCONFIRMED, UNRESOLVED_FINAL
 from src.ledger.store import LedgerRow, latest_state, replay
 from src.policy import belief as belief_mod
 from src.policy.allocator import SlotHazard, solve
 from src.policy.belief import Belief
 from src.policy.costs import PolicyCosts
 from src.policy.gate import ConformalGate
+from src.policy.profiles import get as get_profile
 from src.policy.stopping_rules import AllocationContext
+
+_log = logging.getLogger(__name__)
+
+# Rows that end an attempt's processing without saying what happened to the
+# money. A charge may still have gone through behind any of them, so none of
+# them frees the cycle for another attempt.
+_FATE_UNKNOWN = (PENDING_WEBHOOK_CONFIRMATION, UNCONFIRMED, UNRESOLVED_FINAL)
 
 _REFERENCE_PRIOR: dict = dict(zip(belief_mod.CAUSE_ORDER, belief_mod.REFERENCE_PRIOR))
 
@@ -86,10 +96,15 @@ def _all_mandate_ids(conn) -> list[str]:
 
 def _has_unresolved_commitment(conn, mandate_id: str, cycle_id: int) -> bool:
     """True if this (mandate_id, cycle_id) has a live committed_schedule row
-    -- not voided -- with no RESULT/FAILED ledger row yet for its
-    idempotency_key. Such a row is "in flight": a second plan_cycle() call
-    must not plan another attempt on top of one already committed and not
-    yet resolved."""
+    -- not voided -- whose outcome is not known yet. Such a row is "in
+    flight": a second plan_cycle() call must not plan another attempt on top
+    of it.
+
+    The outcome is known once a RESULT/FAILED ledger row says so. A row whose
+    reason is in _FATE_UNKNOWN does not: the provider accepted the payment
+    without confirming it, or could not be asked. Planning past one of those
+    could charge the customer twice. A payment waiting for its webhook becomes
+    known when payment.failed arrives for that same payment."""
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -99,10 +114,18 @@ def _has_unresolved_commitment(conn, mandate_id: str, cycle_id: int) -> bool:
                 SELECT 1 FROM ledger l
                 WHERE l.idempotency_key = cs.idempotency_key
                   AND l.state IN ('RESULT', 'FAILED')
+                  AND (
+                    l.reason IS NULL OR l.reason <> ALL(%s)
+                    OR EXISTS (
+                      SELECT 1 FROM ingested_event ie
+                      WHERE ie.provider_ref = l.provider_ref
+                        AND ie.event_type = 'payment.failed'
+                    )
+                  )
               )
             LIMIT 1
             """,
-            (mandate_id, cycle_id),
+            (mandate_id, cycle_id, list(_FATE_UNKNOWN)),
         )
         return cur.fetchone() is not None
 
@@ -167,6 +190,21 @@ def _day_index(conn, idempotency_key: str, cycle_start: datetime) -> int:
         )
         row = cur.fetchone()
     return (row[0] - cycle_start).days + 1
+
+
+def _with_real_lead(ctx: AllocationContext, cycle_start: datetime) -> AllocationContext:
+    """`ctx` with plan_day moved on, if needed, so that solve()'s first
+    eligible day is at least 24 real hours away.
+
+    solve() counts in whole days. Planned a minute after the day-2 attempt
+    ran, "the next day" is 23h59 away -- less than clause 6(a)'s lead, and
+    refused by committed_schedule's CHECK. Choosing the day belongs here, in
+    planning; commit() deliberately never moves one."""
+    day = timedelta(days=1)
+    first_legal_day = 1 - (cycle_start - (clock.now() + day)) // day
+    fresh = get_profile(ctx.profile).requires_fresh_notification(ctx.attempts_used + 1)
+    lead = 1 if fresh else 0
+    return replace(ctx, plan_day=max(ctx.plan_day, first_legal_day - lead))
 
 
 def _latest_normalized_decline(conn, mandate_id: str) -> tuple[str, str] | None:
@@ -291,22 +329,30 @@ def plan_cycle(
     read its belief source and context, solve(), and commit() the result.
     Returns the ScheduledAttempts actually committed (chosen_action ==
     ATTEMPT) -- commit() still writes every other decision's `plan` row for
-    audit either way, per its own docstring."""
+    audit either way, per its own docstring.
+
+    One mandate that cannot be planned is logged and skipped. The others are
+    different customers and must not wait for it."""
     committed: list[ScheduledAttempt] = []
     for mandate_id in _all_mandate_ids(conn):
         if not _is_eligible(conn, mandate_id, cycle_id):
             continue
 
-        belief, terminal_outcome = _belief_source(conn, mandate_id, cycle_id)
-        ctx = _read_context(
-            conn, mandate_id=mandate_id, cycle_id=cycle_id, profile=profile,
-            costs=costs, cycle_start=cycle_start,
-        )
-        if terminal_outcome is not None:
-            ctx = ctx.with_terminal(terminal_outcome)
+        try:
+            belief, terminal_outcome = _belief_source(conn, mandate_id, cycle_id)
+            ctx = _read_context(
+                conn, mandate_id=mandate_id, cycle_id=cycle_id, profile=profile,
+                costs=costs, cycle_start=cycle_start,
+            )
+            if terminal_outcome is not None:
+                ctx = ctx.with_terminal(terminal_outcome)
+            ctx = _with_real_lead(ctx, cycle_start)
 
-        plan = solve(belief, ctx, hazard=hazard, costs=costs, gate=gate)
-        scheduled = commit(conn, plan, cycle_start=cycle_start)
+            plan = solve(belief, ctx, hazard=hazard, costs=costs, gate=gate)
+            scheduled = commit(conn, plan, cycle_start=cycle_start)
+        except (CommitError, LookupError) as exc:
+            _log.warning("plan_cycle: skipped %s in cycle %s: %s", mandate_id, cycle_id, exc)
+            continue
         if scheduled is not None:
             committed.append(scheduled)
     return committed

@@ -55,12 +55,16 @@ reverted NEVER_SENT fast path above demonstrated by breaking it.
 """
 from __future__ import annotations
 
+import logging
+
 from src.core import clock
 from src.core.types import LedgerState
 from src.execute import lease
 from src.execute.executor import PENDING_WEBHOOK_CONFIRMATION, SUCCESS_STATUSES, Result
-from src.execute.razorpay_client import RazorpayLike
+from src.execute.razorpay_client import RazorpayClientError, RazorpayLike
 from src.ledger.store import LedgerEntry, append, find_by_key
+
+_log = logging.getLogger(__name__)
 
 UNCONFIRMED = "UNCONFIRMED"
 UNRESOLVED_FINAL = "UNRESOLVED_FINAL"
@@ -201,6 +205,19 @@ def _resolve_found(conn, key: str, found: dict) -> Result:
     )
 
 
+def _ask(client: RazorpayLike, key: str) -> tuple[bool, dict | None]:
+    """(answered, payment) for `key`. A lookup that fails is not an answer:
+    the key is left exactly as it was, for the next pass to ask again. Counting
+    it as "nothing found" would walk a payment towards UNRESOLVED_FINAL during
+    an outage, and letting the error through would leave every other customer's
+    attempt unrecovered."""
+    try:
+        return True, client.find_by_receipt(key)
+    except RazorpayClientError as exc:
+        _log.warning("reconcile: could not look up %s: %s", key, exc)
+        return False, None
+
+
 def reconcile(
     conn, client: RazorpayLike, *, max_unconfirmed_passes: int = DEFAULT_MAX_UNCONFIRMED_PASSES
 ) -> list[Result]:
@@ -213,7 +230,9 @@ def reconcile(
     handled_this_call: set[str] = set()
 
     for key in _dangling_keys(conn):
-        found = client.find_by_receipt(key)
+        answered, found = _ask(client, key)
+        if not answered:
+            continue
         if found is not None:
             results.append(_resolve_found(conn, key, found))
         else:
@@ -233,7 +252,9 @@ def reconcile(
     for key in _stuck_keys(conn):
         if key in handled_this_call:
             continue
-        found = client.find_by_receipt(key)
+        answered, found = _ask(client, key)
+        if not answered:
+            continue
         if found is not None:
             results.append(_resolve_found(conn, key, found))
             continue

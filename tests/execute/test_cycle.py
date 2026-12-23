@@ -23,7 +23,10 @@ import pytest
 from src.core import clock
 from src.core.types import Cause, MandateState, Profile
 from src.execute.cycle import _read_context, plan_cycle, run_due
-from src.ledger.store import record_lifecycle_event, replay
+from src.execute.recover import UNCONFIRMED, UNRESOLVED_FINAL
+from src.ledger.store import (
+    LedgerEntry, append, record_ingested_event, record_lifecycle_event, replay,
+)
 from src.policy.costs import PolicyCosts
 
 CYCLE_START = datetime(2026, 1, 1, 10, 0, 0, tzinfo=timezone.utc)  # hour 10: outside quiet hours
@@ -363,3 +366,103 @@ def test_mandate_rejects_ceiling_below_amount(pg_schema):
 def test_mandate_rejects_negative_amount(pg_schema):
     with pytest.raises(psycopg.errors.CheckViolation):
         _insert_mandate(pg_schema.conn, "M-BAD-AMOUNT", amount_paise=-1, ceiling_paise=50_000)
+
+
+# === a charge whose fate is unknown is never planned past ===================
+
+def _plan(conn):
+    return plan_cycle(conn, cycle_id=1, cycle_start=CYCLE_START, hazard=_ATTEMPT_HAZARD, costs=_COSTS)
+
+
+def _run_first_attempt(conn, client, *, minutes_late=0):
+    """Commit and execute one attempt; the clock is left where it ran."""
+    clock.set_frozen(CYCLE_START)
+    (attempt,) = _plan(conn)
+    clock.set_frozen(attempt.scheduled_for + timedelta(minutes=minutes_late))
+    run_due(conn, client, costs=_COSTS, owner="worker-a")
+    return attempt
+
+
+def test_a_payment_awaiting_its_webhook_is_not_replanned(pg_schema):
+    """The provider took the payment and has not said whether it settled.
+    Another attempt now could charge the customer twice."""
+    mandate_id = "M-CYCLE-PENDING"
+    _seed_mandate(pg_schema.conn, mandate_id)
+    client = _FakeClient(charge_response={"id": "pay_wait", "status": "created"})
+    _run_first_attempt(pg_schema.conn, client)
+
+    clock.set_frozen(clock.now() + timedelta(days=3))
+    assert _plan(pg_schema.conn) == []
+    assert _committed_schedule_count(pg_schema.conn, mandate_id, 1) == 1
+
+
+def test_a_pending_payment_is_replanned_once_its_failure_is_confirmed(pg_schema):
+    mandate_id = "M-CYCLE-PENDING-FAILED"
+    _seed_mandate(pg_schema.conn, mandate_id)
+    client = _FakeClient(charge_response={"id": "pay_wait", "status": "created"})
+    first = _run_first_attempt(pg_schema.conn, client)
+
+    def failed(event_id, provider_ref):
+        record_ingested_event(
+            pg_schema.conn, event_id=event_id, event_type="payment.failed",
+            raw_payload_sha256="0" * 64, mandate_id=mandate_id, provider_ref=provider_ref,
+            decline_code=None, decline_text=None, decline_class="INSUFFICIENT_FUNDS",
+            cause_prior_json="{}", taxonomy_version="t", prior_version="p", amount_paise=50_000,
+        )
+
+    failed("evt-other", "pay_some_other_payment")
+    assert _plan(pg_schema.conn) == [], "another payment's failure says nothing about this one"
+
+    failed("evt-this", "pay_wait")
+    (second,) = _plan(pg_schema.conn)
+    assert second.attempt_index == first.attempt_index + 1
+
+
+@pytest.mark.parametrize("reason", [UNCONFIRMED, UNRESOLVED_FINAL])
+def test_an_attempt_the_provider_could_not_confirm_is_not_replanned(pg_schema, reason):
+    _seed_mandate(pg_schema.conn, "M-CYCLE-UNKNOWN")
+    clock.set_frozen(CYCLE_START)
+    (attempt,) = _plan(pg_schema.conn)
+    append(pg_schema.conn, LedgerEntry(
+        idempotency_key=attempt.idempotency_key, mandate_id=attempt.mandate_id,
+        cycle_id=attempt.cycle_id, attempt_index=attempt.attempt_index, action=attempt.action,
+        state="FAILED", amount_paise=attempt.amount_paise, profile=attempt.profile,
+        payload_sha256="0" * 64, decision_sha256=attempt.decision_sha256, reason=reason,
+    ))
+    clock.set_frozen(CYCLE_START + timedelta(days=3))
+    assert _plan(pg_schema.conn) == []
+
+
+# === the 24-hour lead, on a real clock =====================================
+
+@pytest.mark.parametrize("profile", list(Profile))
+@pytest.mark.parametrize("minutes_late", [0, 1, 90])
+def test_the_next_attempt_is_always_a_full_day_ahead(pg_schema, profile, minutes_late):
+    """An attempt never runs at the exact scheduled second. Planned a minute
+    later, the next calendar day is 23h59 away and could not be committed."""
+    _seed_mandate(pg_schema.conn, "M-CYCLE-LEAD")
+
+    def plan():
+        return plan_cycle(
+            pg_schema.conn, cycle_id=1, cycle_start=CYCLE_START,
+            hazard=_ATTEMPT_HAZARD, costs=_COSTS, profile=profile,
+        )
+
+    clock.set_frozen(CYCLE_START)
+    (first,) = plan()
+    clock.set_frozen(first.scheduled_for + timedelta(minutes=minutes_late))
+    client = _FakeClient(charge_exception=_declined("insufficient funds"))
+    assert run_due(pg_schema.conn, client, costs=_COSTS, owner="worker-a")[0].outcome == "STILL_PENDING"
+
+    (second,) = plan()
+    assert second.scheduled_for >= clock.now() + timedelta(hours=24)
+
+
+def test_one_unplannable_mandate_does_not_stop_the_others(pg_schema, caplog):
+    """M-A sorts first and has no lifecycle history, so it cannot be planned."""
+    _insert_mandate(pg_schema.conn, "M-A-BROKEN")
+    _seed_mandate(pg_schema.conn, "M-B-FINE")
+    clock.set_frozen(CYCLE_START)
+
+    assert [a.mandate_id for a in _plan(pg_schema.conn)] == ["M-B-FINE"]
+    assert "M-A-BROKEN" in caplog.text

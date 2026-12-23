@@ -1,6 +1,6 @@
 """FastAPI receiver for Razorpay webhook deliveries -- payment.failed and
 subscription.* events. Order of operations, strictly: verify signature ->
-parse -> replay-window check -> dedupe -> classify/route -> single write.
+parse -> replay-window check -> one transaction (dedupe, classify/route, write).
 Nothing before signature verification touches the database or trusts the
 body's contents.
 
@@ -57,7 +57,11 @@ async def receive_webhook(request: Request, conn=Depends(get_conn)):
     if not received_signature:
         raise HTTPException(status_code=400, detail="missing signature")
 
+    # An unset secret must stop everything: an HMAC keyed on an empty string is
+    # one anybody can compute. 503, so Razorpay retries once it is configured.
     secret = os.environ.get("RAZORPAY_WEBHOOK_SECRET", "")
+    if not secret:
+        raise HTTPException(status_code=503, detail="webhook secret not configured")
     expected_signature = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected_signature, received_signature):
         raise HTTPException(status_code=400, detail="invalid signature")
@@ -71,20 +75,26 @@ async def receive_webhook(request: Request, conn=Depends(get_conn)):
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="invalid JSON body")
 
-    event_time = datetime.fromtimestamp(payload["created_at"], tz=timezone.utc)
+    created_at = payload.get("created_at") if isinstance(payload, dict) else None
+    if not isinstance(created_at, int):
+        raise HTTPException(status_code=400, detail="missing created_at")
+    event_time = datetime.fromtimestamp(created_at, tz=timezone.utc)
     age_seconds = abs((now() - event_time).total_seconds())
     if age_seconds > REPLAY_WINDOW_SECONDS:
         raise HTTPException(status_code=400, detail="event outside replay window")
 
-    if dedupe.seen(conn, event_id):
-        return {"status": "duplicate"}
-    dedupe.mark(conn, event_id, payload.get("event", ""))
-
     event_type = payload.get("event", "")
-    if event_type == "payment.failed":
-        _handle_payment_failed(conn, event_id, event_type, raw_body, payload)
-    elif event_type.startswith("subscription."):
-        record_lifecycle(conn, event_id, payload)
+
+    # Marking the event and acting on it succeed or fail together. Marked on
+    # its own, an event whose handling then failed would be answered as a
+    # duplicate on every retry -- and a customer's opt-out would be lost.
+    with conn.transaction():
+        if not dedupe.mark(conn, event_id, event_type):
+            return {"status": "duplicate"}
+        if event_type == "payment.failed":
+            _handle_payment_failed(conn, event_id, event_type, raw_body, payload)
+        elif event_type.startswith("subscription."):
+            record_lifecycle(conn, event_id, payload)
     # Any other event type: already dedupe-marked above; otherwise a no-op.
     # Returning 200 here (rather than only for handled types) matters --
     # Razorpay retries a non-2xx for 24h, and there is no reason to make it

@@ -32,7 +32,7 @@ project made of belief.py's overconfidence (DECISIONS.md, 2026-08-29, B7).
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 
 from src.core.types import Action, MandateState, Outcome, Profile
@@ -164,11 +164,20 @@ class AllocationContext:
 _CONTACTING_ACTIONS = (Action.ATTEMPT, Action.OFFER, Action.REAUTH)
 
 
+# Quiet hours are the customer's evening and night, and every mandate here is
+# Indian. A fixed offset is exact: India has one time zone and no daylight
+# saving, so no time zone database is needed.
+IST = timezone(timedelta(hours=5, minutes=30), "IST")
+
+
 def _in_quiet_hours(at: datetime, start_hour: int, end_hour: int) -> bool:
-    """True if `at`'s local hour falls in the [start_hour, end_hour) window,
-    wrapping past midnight (e.g. 21 -> 8 means 21:00-23:59 and 00:00-07:59
-    are both in-window)."""
-    hour = at.hour
+    """True if `at` falls in the [start_hour, end_hour) window on an Indian
+    clock, wrapping past midnight (e.g. 21 -> 8 means 21:00-23:59 and
+    00:00-07:59 are both in-window). `at` must carry its time zone: a naive
+    datetime does not say which hour it is for the customer."""
+    if at.tzinfo is None:
+        raise ValueError(f"quiet hours need a timezone-aware datetime, got {at!r}")
+    hour = at.astimezone(IST).hour
     if start_hour <= end_hour:
         return start_hour <= hour < end_hour
     return hour >= start_hour or hour < end_hour
